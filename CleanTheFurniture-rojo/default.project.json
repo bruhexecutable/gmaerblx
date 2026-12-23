@@ -1,0 +1,9 @@
+{
+  "name": "CleanTheFurnitureForMum",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": { "FurnitureShared": { "$path": "src/shared" } },
+    "ServerScriptService": { "FurnitureGameServer": { "$path": "src/server" } },
+    "StarterPlayer": { "StarterPlayerScripts": { "FurnitureGameClient": { "$path": "src/client" } } }
+  }
+}
