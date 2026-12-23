@@ -19,6 +19,7 @@ remote.Parent = ReplicatedStorage
 local world = WorldBuilder.build()
 local furniture = world:WaitForChild("Furniture")
 local mumLabel = world.Mum.Head.Bubble.Text
+local lastActionAt = os.clock()
 
 type PieceState = { model: Instance, start: number, removed: number, done: boolean }
 type Surface = { grid: DirtGrid.Grid, piece: PieceState, part: BasePart }
@@ -77,6 +78,86 @@ local function progressTable(): { [string]: number }
 	return t
 end
 
+-- The server owns the dirt, the coins and the upgrades. Clients only ask.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("FurnitureShared")
+local Config = require(Shared:WaitForChild("Config"))
+local DirtGrid = require(Shared:WaitForChild("DirtGrid"))
+local WorldBuilder = require(script.Parent:WaitForChild("WorldBuilder"))
+local SaveData = require(script.Parent:WaitForChild("SaveData"))
+
+local oldRemote = ReplicatedStorage:FindFirstChild("FurnitureNet")
+if oldRemote then
+	oldRemote:Destroy()
+end
+local remote = Instance.new("RemoteEvent")
+remote.Name = "FurnitureNet"
+remote.Parent = ReplicatedStorage
+
+local world = WorldBuilder.build()
+local furniture = world:WaitForChild("Furniture")
+local mumLabel = world.Mum.Head.Bubble.Text
+local lastActionAt = os.clock()
+local lastScoldAt = -100
+local scoldVentUntil = 0
+local lastStage = 0
+local lastEncourageAt = -100
+
+local STAGE_LINES = {
+	[1] = { "Hmm... I can still see dust, love.", "Tick tock, sweetheart..." },
+	[2] = { "The guests will be here SOON.", "Don't make me come over there." },
+	[3] = { "You're testing my patience...", "I did NOT raise a slob." },
+	[4] = { "Clean. NOW.", "Don't make me get up." },
+}
+
+local function clamp01(x: number): number
+	return math.clamp(x, 0, 1)
+end
+
+local function smooth01(a: number, b: number, x: number): number
+	local t = clamp01((x - a) / (b - a))
+	return t * t * (3 - 2 * t)
+end
+
+local function roomShare(): number
+	local sum, count = 0, 0
+	for _, p in pieces do
+		sum += pieceProgress(p)
+		count += 1
+	end
+	return sum / math.max(1, count)
+end
+
+local function computeMood(now: number): (number, number, number, number)
+	local left = math.max(0, deadline - now)
+	local t = clamp01(1 - left / Config.ROUND_SECONDS)
+	local share = roomShare()
+	local expected = t * 0.88
+	local behind = clamp01((expected - share) / 0.3)
+	local idle = clamp01((now - lastActionAt - 8) / 14)
+	local endgame = smooth01(0.72, 1, t) * (1 - share * 0.7)
+	local anger = behind * 0.62 + idle * 0.86 + endgame * 0.6
+	anger += smooth01(0.9, 1, t) * 0.28 * (1 - share)
+	anger *= 1 - share * 0.42
+	if now < scoldVentUntil then
+		anger -= 0.24 * ((scoldVentUntil - now) / 12)
+	end
+	anger = clamp01(anger)
+	local stage = 0
+	if anger >= 0.86 then
+		stage = 4
+	elseif anger >= 0.62 then
+		stage = 3
+	elseif anger >= 0.38 then
+		stage = 2
+	elseif anger >= 0.17 then
+		stage = 1
+	end
+	return anger, stage, share, left
+end
+
 local function snapshot(): { [string]: buffer }
 	local data = {}
 	for id, surface in surfaces do
@@ -115,6 +196,10 @@ local function newRound()
 	roomDone = false
 	round += 1
 	deadline = os.clock() + Config.ROUND_SECONDS
+	lastActionAt = os.clock()
+	lastScoldAt = -100
+	scoldVentUntil = 0
+	lastStage = 0
 	mum("Guests are coming! Start with the coffee table, love.")
 	remote:FireAllClients("snapshot", snapshot(), progressTable(), true)
 end
@@ -186,7 +271,13 @@ local function timeUp()
 	local share = sum / math.max(1, count)
 	local stars = share >= 0.75 and 2 or (share >= 0.35 and 1 or 0)
 	local bonus = math.floor(Config.ROOM_BONUS * share)
-	mum(stars > 0 and "The guests are here! Not bad at all." or "Oh no, the guests are here already!")
+	if stars >= 2 then
+		mum("The guests are here! Not bad at all.")
+	elseif stars >= 1 then
+		mum("The guests are here... and half the lounge is still filthy.")
+	else
+		mum("You had your chance. Now you'll see what happens when Mum gets MAD.")
+	end
 	for player in states do
 		pay(player, bonus)
 	end
@@ -233,6 +324,7 @@ local function stroke(player: Player, id: any, u1: any, v1: any, u2: any, v2: an
 	if removed <= 0 then
 		return
 	end
+	lastActionAt = now
 
 	local cells = {}
 	for _, i in changed do
@@ -282,6 +374,7 @@ remote.OnServerEvent:Connect(function(player: Player, action: any, a: any, b: an
 			for _, item in model:WaitForChild("Clutter"):GetChildren() do
 				if item:GetAttribute("ClutterId") == a and inReach(player, (item :: BasePart).Position) then
 					item:Destroy()
+					lastActionAt = os.clock()
 					pay(player, Config.CLUTTER_VALUE)
 					return
 				end
@@ -294,6 +387,7 @@ remote.OnServerEvent:Connect(function(player: Player, action: any, a: any, b: an
 			if cost and s.coins >= cost then
 				s.coins -= cost
 				s.levels[a] += 1
+				lastActionAt = os.clock()
 				remote:FireClient(player, "bought")
 				sendStats(player)
 			end
@@ -317,6 +411,7 @@ for _, child in world:GetChildren() do
 			local s = states[player]
 			if s and s.work > 0 then
 				s.work = 0
+				lastActionAt = os.clock()
 				sendStats(player)
 				remote:FireClient(player, "rinsed")
 			end
@@ -401,10 +496,34 @@ task.spawn(function()
 	while true do
 		task.wait(1)
 		if not roomDone then
-			local left = math.max(0, math.ceil(deadline - os.clock()))
+			local now = os.clock()
+			local left = math.max(0, math.ceil(deadline - now))
 			remote:FireAllClients("timer", left)
 			if left <= 0 then
 				timeUp()
+			else
+				local anger, stage, share, _ = computeMood(now)
+				local idle = clamp01((now - lastActionAt - 8) / 14)
+				local scolded = false
+				if stage >= 4 and (idle >= 0.8 or anger >= 0.9) and now - lastScoldAt > 14 and left > 6 then
+					lastScoldAt = now
+					scoldVentUntil = now + 12
+					scolded = true
+					remote:FireAllClients("scold", rng:NextInteger(1, 3))
+					mum(rng:NextInteger(1, 2) == 1 and "I said CLEAN, not stand there!" or "You're walking on thin ice, sweetheart.")
+					anger, stage = computeMood(now)
+				end
+				remote:FireAllClients("mood", anger, left, share, stage)
+				if not scolded then
+					local lines2 = STAGE_LINES[stage]
+					if stage > lastStage and lines2 then
+						mum(lines2[rng:NextInteger(1, #lines2)])
+					elseif stage <= 1 and lastStage >= 2 and now - lastEncourageAt > 10 then
+						lastEncourageAt = now
+						mum("That's better... keep going, sweetheart.")
+					end
+				end
+				lastStage = stage
 			end
 		end
 	end
